@@ -258,8 +258,8 @@ func (c *TestCluster) ScaleDeployment(ctx context.Context, namespace, deployment
 	return err
 }
 
-func (c *TestCluster) CreateMockCert(ctx context.Context, namespace string, certName string, caCrt, tlsCret, tlsKey []byte) error {
-	certDef := &corev1.Secret{
+func tlsMockSecret(certName string, caCrt, tlsCret, tlsKey []byte) *corev1.Secret {
+	return &corev1.Secret{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       "Secret",
 			APIVersion: "v1",
@@ -274,8 +274,10 @@ func (c *TestCluster) CreateMockCert(ctx context.Context, namespace string, cert
 			"tls.key": tlsKey,
 		},
 	}
+}
 
-	_, err := c.Client().CoreV1().Secrets(namespace).Create(ctx, certDef, metav1.CreateOptions{})
+func (c *TestCluster) CreateMockCert(ctx context.Context, namespace string, certName string, caCrt, tlsCret, tlsKey []byte) error {
+	_, err := c.Client().CoreV1().Secrets(namespace).Create(ctx, tlsMockSecret(certName, caCrt, tlsCret, tlsKey), metav1.CreateOptions{})
 	if err != nil {
 		return err
 	}
