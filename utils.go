@@ -64,6 +64,26 @@ func (c *TestCluster) ExecPodContainer(ctx context.Context, namespace string, po
 	return stdout, stderr, err
 }
 
+// GetPodLogs returns log output from a pod. When container is empty, the pod's default container is used.
+func (c *TestCluster) GetPodLogs(ctx context.Context, namespace, pod, container string) (string, error) {
+	opts := &corev1.PodLogOptions{}
+	if container != "" {
+		opts.Container = container
+	}
+	req := c.Client().CoreV1().Pods(namespace).GetLogs(pod, opts)
+	logs, err := req.Stream(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to get logs for pod %s/%s: %w", namespace, pod, err)
+	}
+	defer func() { _ = logs.Close() }()
+
+	buf, err := io.ReadAll(logs)
+	if err != nil {
+		return "", fmt.Errorf("failed to read logs for pod %s/%s: %w", namespace, pod, err)
+	}
+	return string(buf), nil
+}
+
 // Execute a job running a pod with a given command
 func (c *TestCluster) RunJob(ctx context.Context, namespace string, job *batchv1.Job) (string, error) {
 	_, err := c.Client().BatchV1().Jobs(namespace).Create(ctx, job, metav1.CreateOptions{})
