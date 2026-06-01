@@ -135,20 +135,7 @@ func (c *TestCluster) RunJob(ctx context.Context, namespace string, job *batchv1
 		return "", fmt.Errorf("no pods found for job %s", job.Name)
 	}
 
-	// Get logs from the pod
-	req := c.Client().CoreV1().Pods(namespace).GetLogs(podList.Items[0].Name, &corev1.PodLogOptions{})
-	logs, err := req.Stream(ctx)
-	if err != nil {
-		return "", fmt.Errorf("failed to get logs: %w", err)
-	}
-	defer logs.Close()
-
-	buf, err := io.ReadAll(logs)
-	if err != nil {
-		return "", err
-	}
-
-	return string(buf), nil
+	return c.GetPodLogs(ctx, namespace, podList.Items[0].Name, "")
 }
 
 // GetRaw performs a raw GET request to the Kubernetes API, equivalent to 'kubectl get --raw <apiPath>'

@@ -20,6 +20,14 @@ go test ./... -count=1 -v
 go test -tags=integration ./... -count=1 -v
 ```
 
+**EKS API smoke** (optional; calls `eks:DescribeCluster` only—no Kubernetes API, no kubeconfig):
+
+```bash
+EKS_CLUSTER_NAME=your-cluster go test -tags=eks ./aws/... -count=1 -v
+```
+
+See **`aws/README.md`** (Layer 1 vs Layer 2) for how this relates to full EKS Helm / CSI tests later.
+
 ## How to Contribute
 
 ### 🗣️ Participate in Discussions
