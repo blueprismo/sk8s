@@ -191,33 +191,35 @@ func (c *TestCluster) WaitForJob(ctx context.Context, namespace string, jobName 
 	return c.WaitFor(ctx, fn)
 }
 
+// logFailedJob prints the job's status plus its pods' status and logs, using the Kubernetes API
+// directly so it works uniformly for both local k3s and real clusters (e.g. AWS EKS).
 func (c *TestCluster) logFailedJob(ctx context.Context, namespace string, jobName string) {
 	logger := LoggerFromContext(ctx)
-	commands := [][]string{
-		{"kubectl", "describe", "job", jobName, "-n", namespace},
-		{"kubectl", "get", "pods", "-n", namespace, "-l", "job-name=" + jobName, "-o", "wide"},
-		{"kubectl", "logs", "job/" + jobName, "-n", namespace, "--all-containers=true"},
+
+	job, err := c.Client().BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil {
+		logger.Printf("Failed to get job %s/%s: %v", namespace, jobName, err)
+	} else {
+		logger.Printf("Job %s/%s status: %+v", namespace, jobName, job.Status)
 	}
 
-	for _, cmd := range commands {
-		exitCode, reader, err := c.cluster.Exec(ctx, cmd)
+	pods, err := c.Client().CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: "job-name=" + jobName,
+	})
+	if err != nil {
+		logger.Printf("Failed to list pods for job %s/%s: %v", namespace, jobName, err)
+		return
+	}
+
+	for _, pod := range pods.Items {
+		logger.Printf("Pod %s/%s phase=%s", namespace, pod.Name, pod.Status.Phase)
+
+		logs, err := c.GetPodLogs(ctx, namespace, pod.Name, "")
 		if err != nil {
-			logger.Printf("Failed to run %q: %v", strings.Join(cmd, " "), err)
+			logger.Printf("Failed to get logs for pod %s/%s: %v", namespace, pod.Name, err)
 			continue
 		}
-
-		output, readErr := io.ReadAll(reader)
-		if readErr != nil {
-			logger.Printf("Failed to read %q output: %v", strings.Join(cmd, " "), readErr)
-			continue
-		}
-
-		if exitCode != 0 {
-			logger.Printf("%s exited %d:\n%s", strings.Join(cmd, " "), exitCode, string(output))
-			continue
-		}
-
-		logger.Printf("%s:\n%s", strings.Join(cmd, " "), string(output))
+		logger.Printf("Logs for pod %s/%s:\n%s", namespace, pod.Name, logs)
 	}
 }
 
@@ -263,26 +265,54 @@ func (c *TestCluster) WaitForDeploymentReplicaCount(ctx context.Context, namespa
 	return c.WaitFor(ctx, fn)
 }
 
+// logNamespaceResources prints a summary of pods, deployments, statefulsets, daemonsets, and
+// services in namespace using the Kubernetes API directly, so it works uniformly for both local
+// k3s and real clusters (e.g. AWS EKS).
 func (c *TestCluster) logNamespaceResources(ctx context.Context, namespace string) {
 	logger := LoggerFromContext(ctx)
 	logger.Printf("Deployment still not ready. Checking resources in namespace %s...", namespace)
-	exitCode, reader, err := c.cluster.Exec(ctx, []string{
-		"kubectl", "get", "all", "-n", namespace,
-	})
-	if err != nil {
-		logger.Printf("Failed to get namespace %s resources: %v", namespace, err)
-		return
+
+	client := c.Client()
+
+	if pods, err := client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{}); err != nil {
+		logger.Printf("Failed to list pods in namespace %s: %v", namespace, err)
+	} else {
+		for _, pod := range pods.Items {
+			logger.Printf("pod/%s phase=%s", pod.Name, pod.Status.Phase)
+		}
 	}
-	output, readErr := io.ReadAll(reader)
-	if readErr != nil {
-		logger.Printf("Failed to read kubectl output: %v", readErr)
-		return
+
+	if deployments, err := client.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{}); err != nil {
+		logger.Printf("Failed to list deployments in namespace %s: %v", namespace, err)
+	} else {
+		for _, d := range deployments.Items {
+			logger.Printf("deployment/%s ready=%d/%d", d.Name, d.Status.ReadyReplicas, d.Status.Replicas)
+		}
 	}
-	if exitCode != 0 {
-		logger.Printf("kubectl get all failed with exit code %d: %s", exitCode, string(output))
-		return
+
+	if statefulSets, err := client.AppsV1().StatefulSets(namespace).List(ctx, metav1.ListOptions{}); err != nil {
+		logger.Printf("Failed to list statefulsets in namespace %s: %v", namespace, err)
+	} else {
+		for _, s := range statefulSets.Items {
+			logger.Printf("statefulset/%s ready=%d/%d", s.Name, s.Status.ReadyReplicas, s.Status.Replicas)
+		}
 	}
-	logger.Printf("Namespace %s resources:\n%s", namespace, string(output))
+
+	if daemonSets, err := client.AppsV1().DaemonSets(namespace).List(ctx, metav1.ListOptions{}); err != nil {
+		logger.Printf("Failed to list daemonsets in namespace %s: %v", namespace, err)
+	} else {
+		for _, d := range daemonSets.Items {
+			logger.Printf("daemonset/%s ready=%d/%d", d.Name, d.Status.NumberReady, d.Status.DesiredNumberScheduled)
+		}
+	}
+
+	if events, err := client.CoreV1().Events(namespace).List(ctx, metav1.ListOptions{}); err == nil {
+		for _, event := range events.Items {
+			if event.Type == corev1.EventTypeWarning {
+				logger.Printf("event %s/%s: %s - %s", event.InvolvedObject.Kind, event.InvolvedObject.Name, event.Reason, event.Message)
+			}
+		}
+	}
 
 	// Describe any pods that are not in a healthy state
 	c.logUnhealthyPods(ctx, namespace)
@@ -312,17 +342,19 @@ func (c *TestCluster) logUnhealthyPods(ctx context.Context, namespace string) {
 		}
 
 		if isUnhealthy {
-			logger.Printf("Describing unhealthy pod %s (phase: %s)...", pod.Name, phase)
-			exitCode, reader, err := c.cluster.Exec(ctx, []string{
-				"kubectl", "describe", "pod", pod.Name, "-n", namespace,
-			})
-			if err != nil {
-				logger.Printf("Failed to describe pod %s: %v", pod.Name, err)
-				continue
+			logger.Printf("Pod %s (phase: %s) is unhealthy", pod.Name, phase)
+
+			for _, cond := range pod.Status.Conditions {
+				logger.Printf("  condition %s=%s reason=%q message=%q", cond.Type, cond.Status, cond.Reason, cond.Message)
 			}
-			output, _ := io.ReadAll(reader)
-			if exitCode == 0 && len(output) > 0 {
-				logger.Printf("Pod %s description:\n%s", pod.Name, string(output))
+
+			for _, cs := range pod.Status.ContainerStatuses {
+				switch {
+				case cs.State.Waiting != nil:
+					logger.Printf("  container %s waiting: reason=%q message=%q", cs.Name, cs.State.Waiting.Reason, cs.State.Waiting.Message)
+				case cs.State.Terminated != nil:
+					logger.Printf("  container %s terminated: exitCode=%d reason=%q message=%q", cs.Name, cs.State.Terminated.ExitCode, cs.State.Terminated.Reason, cs.State.Terminated.Message)
+				}
 			}
 		}
 	}

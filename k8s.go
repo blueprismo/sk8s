@@ -81,6 +81,8 @@ func WithLoggingOptions(clusterWarnings bool, podLogs bool) CustomizeClusterOpti
 }
 
 type TestCluster struct {
+	// cluster is nil for clusters obtained via GetExistingCluster: there is no local container
+	// to exec into, load images into, or copy files to. Methods that require it guard against nil.
 	cluster       *k3s.K3sContainer
 	client        *kubernetes.Clientset
 	dynamicClient dynamic.Interface
@@ -88,6 +90,19 @@ type TestCluster struct {
 	provider      *tc.DockerProvider
 	helmSettings  *cli.EnvSettings
 	tmpDir        string
+
+	// restConfig, when set, is returned directly by getClusterConfig instead of being derived
+	// from kubeConfigFn on every call. Set by GetExistingCluster for clusters that are not a
+	// local k3s container, so that a WrapTransport-based credential refresh (see aws.RESTConfig)
+	// is preserved rather than discarded by round-tripping through a static kubeconfig document.
+	restConfig *rest.Config
+
+	// kubeConfigFn returns the kubeconfig YAML document to use for building the initial REST
+	// config (k3s only, see GetCluster) and Helm settings (see HelmSettings, both k3s and
+	// GetExistingCluster). It is called each time a fresh copy is needed rather than cached once,
+	// so implementations backed by short-lived credentials (see GetExistingCluster) can mint a
+	// new document per call.
+	kubeConfigFn KubeConfigProvider
 }
 
 func GetCluster(t *testing.T, ctx context.Context, opts ...CustomizeClusterOption) (*TestCluster, error) {
@@ -137,7 +152,11 @@ func GetCluster(t *testing.T, ctx context.Context, opts ...CustomizeClusterOptio
 		return nil, err
 	}
 
-	restcfg, err := getClusterConfig(ctx, k3sContainer)
+	kubeConfigFn := func(ctx context.Context) ([]byte, error) {
+		return k3sContainer.GetKubeConfig(ctx)
+	}
+
+	restcfg, err := restConfigFromKubeConfigFn(ctx, kubeConfigFn)
 	if err != nil {
 		return nil, err
 	}
@@ -160,13 +179,66 @@ func GetCluster(t *testing.T, ctx context.Context, opts ...CustomizeClusterOptio
 	tmpDir := t.TempDir()
 
 	return &TestCluster{
-		cluster:  k3sContainer,
-		client:   k8s,
-		provider: provider,
-		tmpDir:   tmpDir,
+		cluster:      k3sContainer,
+		client:       k8s,
+		provider:     provider,
+		tmpDir:       tmpDir,
+		kubeConfigFn: kubeConfigFn,
 	}, nil
 }
 
+// KubeConfigProvider returns a fresh kubeconfig YAML document on each call. It is called again
+// every time a caller needs an up-to-date kubeconfig (for example on each HelmSettings refresh),
+// rather than being cached once, so implementations backed by short-lived credentials (for
+// example AWS EKS bearer tokens, see the aws subpackage's KubeConfig function) do not go stale
+// during a long test run.
+type KubeConfigProvider func(ctx context.Context) ([]byte, error)
+
+// GetExistingCluster returns a *TestCluster wired to an already-running Kubernetes cluster
+// reached via restConfig, instead of spinning up a local k3s container (see GetCluster). This is
+// the entry point for pointing sk8s helpers at a real cluster -- for example an AWS EKS cluster
+// via the aws subpackage's RESTConfig and KubeConfig helpers.
+//
+// restConfig is used to build the typed, dynamic, and apiextensions clientsets consumed by most
+// TestCluster helpers (WaitFor*, ExecPod, HelmInstall's underlying REST calls, ...). If it embeds
+// a WrapTransport that refreshes credentials per request (see aws.RESTConfig), those helpers
+// keep working for the life of the process regardless of credential expiry.
+//
+// kubeConfigProvider supplies the kubeconfig YAML consumed by Helm (see HelmSettings), which --
+// unlike restConfig -- must be a file on disk rather than a live Go object.
+//
+// GetExistingCluster does not create, wait for, or otherwise manage the cluster: it must already
+// exist and be reachable. Creating a real EKS cluster from scratch commonly takes 10-15 minutes,
+// so tests built on this should target a pre-existing, already-warm cluster rather than
+// provisioning one per run.
+//
+// Because there is no local container backing the returned TestCluster, methods that require one
+// (LoadImages, LoadImagesWithPlatform, Exec, ApplyRemoteYAMLs, ApplyLocalYAMLs) return an error
+// instead of operating on a container. Preload images by pushing them to a registry the cluster
+// can pull from, and use ExecPod or RunJob for in-cluster commands instead.
+func GetExistingCluster(t *testing.T, ctx context.Context, restConfig *rest.Config, kubeConfigProvider KubeConfigProvider) (*TestCluster, error) {
+	if restConfig == nil {
+		return nil, fmt.Errorf("restConfig is required")
+	}
+	if kubeConfigProvider == nil {
+		return nil, fmt.Errorf("kubeConfigProvider is required")
+	}
+
+	k8s, err := kubernetes.NewForConfig(restConfig)
+	if err != nil {
+		return nil, fmt.Errorf("build kubernetes client: %w", err)
+	}
+
+	return &TestCluster{
+		client:       k8s,
+		restConfig:   restConfig,
+		kubeConfigFn: kubeConfigProvider,
+		tmpDir:       t.TempDir(),
+	}, nil
+}
+
+// Cluster returns the underlying k3s container, or nil for a TestCluster obtained via
+// GetExistingCluster (there is no local container backing a real, external cluster).
 func (c *TestCluster) Cluster() *k3s.K3sContainer {
 	return c.cluster
 }
@@ -212,6 +284,10 @@ func (c *TestCluster) ApiExtClient(ctx context.Context) (*apiextensionsclientset
 
 // Use for helm chart tests
 func (c *TestCluster) LoadImages(ctx context.Context, images ...string) error {
+	if c.cluster == nil {
+		return fmt.Errorf("LoadImages requires a local k3s container; this TestCluster was obtained via GetExistingCluster, so push images to a registry the cluster can pull from instead")
+	}
+
 	for _, image := range images {
 		ref, err := reference.ParseAnyReference(image)
 		if err != nil {
@@ -265,6 +341,10 @@ func (c *TestCluster) LoadImages(ctx context.Context, images ...string) error {
 }
 
 func (c *TestCluster) LoadImagesWithPlatform(ctx context.Context, images []string, platform *ociv1.Platform) error {
+	if c.cluster == nil {
+		return fmt.Errorf("LoadImagesWithPlatform requires a local k3s container; this TestCluster was obtained via GetExistingCluster, so push images to a registry the cluster can pull from instead")
+	}
+
 	imagesTar, err := os.CreateTemp(os.TempDir(), "images*.tar")
 	if err != nil {
 		return fmt.Errorf("creating temporary images file %w", err)
@@ -302,11 +382,15 @@ func (c *TestCluster) LoadImagesWithPlatform(ctx context.Context, images []strin
 }
 
 func (c *TestCluster) getClusterConfig(ctx context.Context) (*rest.Config, error) {
-	return getClusterConfig(ctx, c.cluster)
+	if c.restConfig != nil {
+		return c.restConfig, nil
+	}
+
+	return restConfigFromKubeConfigFn(ctx, c.kubeConfigFn)
 }
 
-func getClusterConfig(ctx context.Context, cluster *k3s.K3sContainer) (*rest.Config, error) {
-	kubeConfigYaml, err := cluster.GetKubeConfig(ctx)
+func restConfigFromKubeConfigFn(ctx context.Context, kubeConfigFn KubeConfigProvider) (*rest.Config, error) {
+	kubeConfigYaml, err := kubeConfigFn(ctx)
 	if err != nil {
 		return nil, err
 	}

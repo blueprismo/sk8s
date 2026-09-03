@@ -20,7 +20,14 @@ import (
 	"k8s.io/client-go/tools/remotecommand"
 )
 
+// Exec runs cmd inside the local k3s container (e.g. crictl, ctr, or other node-level tooling).
+// It is not available for clusters obtained via GetExistingCluster, which have no local
+// container to exec into; use ExecPod or RunJob to run commands against a real cluster instead.
 func (c *TestCluster) Exec(ctx context.Context, cmd []string, options ...exec.ProcessOption) (int, io.Reader, error) {
+	if c.cluster == nil {
+		return 0, nil, fmt.Errorf("Exec requires a local k3s container; this TestCluster was obtained via GetExistingCluster, so use ExecPod or RunJob instead")
+	}
+
 	return c.cluster.Exec(ctx, cmd, options...)
 }
 

@@ -83,9 +83,40 @@ func WithCustomizers(customize ...tc.ContainerCustomizer) CustomizeClusterOption
 func WithLoggingOptions(clusterWarnings bool, podLogs bool) CustomizeClusterOption
 ```
 
+### GetExistingCluster
+
+Wires a `*TestCluster` to an already-running cluster (for example a real AWS EKS cluster) instead
+of starting a local k3s container. It does not create, wait for, or manage the cluster's
+lifecycle -- see the `aws` subpackage for building `restConfig` and `kubeConfigProvider` for EKS.
+
+```go
+type KubeConfigProvider func(ctx context.Context) ([]byte, error)
+
+func GetExistingCluster(t *testing.T, ctx context.Context, restConfig *rest.Config, kubeConfigProvider KubeConfigProvider) (*TestCluster, error)
+```
+
+**Example (AWS EKS):**
+
+```go
+cfg, err := sk8saws.LoadConfig(ctx)
+restConfig, err := sk8saws.RESTConfig(ctx, cfg, "my-cluster")
+cluster, err := sk8s.GetExistingCluster(t, ctx, restConfig, func(ctx context.Context) ([]byte, error) {
+    kubeConfig, _, err := sk8saws.KubeConfig(ctx, cfg, "my-cluster")
+    return kubeConfig, err
+})
+```
+
+A `*TestCluster` from `GetExistingCluster` has no local container backing it, so `LoadImages`,
+`LoadImagesWithPlatform`, `Exec`, `ApplyRemoteYAMLs`, and `ApplyLocalYAMLs` return an error instead
+of operating on a container. All other methods (Helm install/uninstall, `WaitFor*`, `ExecPod`,
+`RunJob`, ...) work the same as with a local k3s cluster.
+
 ---
 
 ## Client Access
+
+`Cluster()` returns `nil` for a `*TestCluster` obtained via `GetExistingCluster` (there is no
+local container backing a real, external cluster).
 
 ```go
 func (c *TestCluster) Cluster() *k3s.K3sContainer
@@ -117,6 +148,7 @@ func (c *TestCluster) ApplyYAMLData(ctx context.Context, yamlData []byte, fieldM
 ### ApplyRemoteYAMLs
 
 Downloads and applies YAMLs from remote URLs via `kubectl apply` inside the cluster container.
+Not available for `GetExistingCluster` (no local container to run `kubectl` inside).
 
 ```go
 func (c *TestCluster) ApplyRemoteYAMLs(ctx context.Context, urls []string) error
@@ -125,6 +157,7 @@ func (c *TestCluster) ApplyRemoteYAMLs(ctx context.Context, urls []string) error
 ### ApplyLocalYAMLs
 
 Copies local YAML files into the cluster container and applies them via `kubectl`. Useful for CRDs and custom resources not registered in the Go scheme.
+Not available for `GetExistingCluster` (no local container to copy files into or run `kubectl` inside).
 
 ```go
 func (c *TestCluster) ApplyLocalYAMLs(ctx context.Context, yamlFiles []string) error
@@ -198,6 +231,9 @@ func ChartSourceFromUrlAndAppVersion(repoUrl string, chartName string, appVersio
 
 ## Image Loading
 
+Not available for `GetExistingCluster` (no local container to import images into); push images
+to a registry the cluster can pull from instead.
+
 ```go
 func (c *TestCluster) LoadImages(ctx context.Context, images ...string) error
 func (c *TestCluster) LoadImagesWithPlatform(ctx context.Context, images []string, platform *ociv1.Platform) error
@@ -209,7 +245,8 @@ func (c *TestCluster) LoadImagesWithPlatform(ctx context.Context, images []strin
 
 ### Exec
 
-Executes a command in the K3s container itself.
+Executes a command in the K3s container itself. Not available for `GetExistingCluster`; use
+`ExecPod` or `RunJob` to run commands against a real cluster instead.
 
 ```go
 func (c *TestCluster) Exec(ctx context.Context, cmd []string, options ...exec.ProcessOption) (int, io.Reader, error)

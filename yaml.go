@@ -110,7 +110,14 @@ func (c *TestCluster) ApplyYAMLData(ctx context.Context, yamlData []byte, fieldM
 
 // ApplyRemoteYAMLs downloads and applies yamls from remote URLs using kubectl
 // no need to parse multiple "---" documents as kubectl apply handles them natively
+//
+// Not available for clusters obtained via GetExistingCluster, which have no local container to
+// run kubectl inside.
 func (c *TestCluster) ApplyRemoteYAMLs(ctx context.Context, urls []string) error {
+	if c.cluster == nil {
+		return fmt.Errorf("ApplyRemoteYAMLs requires a local k3s container; this TestCluster was obtained via GetExistingCluster")
+	}
+
 	for _, url := range urls {
 		fmt.Printf("Applying YAML from %s\n", url)
 		_, stderr, err := c.cluster.Exec(ctx, []string{
@@ -128,7 +135,14 @@ func (c *TestCluster) ApplyRemoteYAMLs(ctx context.Context, urls []string) error
 // ApplyLocalYAMLs copies local YAML files into the cluster and applies them using kubectl.
 // This is useful for CRDs and custom resources that may not be registered in the Go scheme.
 // Unlike ApplyYAMLFile, this method uses kubectl directly, which handles any resource type.
+//
+// Not available for clusters obtained via GetExistingCluster, which have no local container to
+// copy files into or run kubectl inside.
 func (c *TestCluster) ApplyLocalYAMLs(ctx context.Context, yamlFiles []string) error {
+	if c.cluster == nil {
+		return fmt.Errorf("ApplyLocalYAMLs requires a local k3s container; this TestCluster was obtained via GetExistingCluster")
+	}
+
 	for _, yamlFile := range yamlFiles {
 		// Copy file to container
 		containerPath := "/tmp/" + filepath.Base(yamlFile)

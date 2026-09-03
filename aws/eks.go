@@ -29,6 +29,10 @@ type ClusterSummary struct {
 	Endpoint   string
 	RegionHint string
 
+	// CertificateAuthorityData is the base64-encoded PEM certificate authority data for the
+	// cluster's API server, exactly as returned by the EKS API. Used by RESTConfig/KubeConfig
+	// (see kubeconfig.go) to build a TLS-trusted client without shelling out to the AWS CLI.
+	CertificateAuthorityData string
 }
 
 // DescribeCluster returns core cluster metadata. It exercises the credential chain
@@ -44,13 +48,19 @@ func (c *EKSClient) DescribeCluster(ctx context.Context, name string) (*ClusterS
 		return nil, fmt.Errorf("describe cluster %q: empty response", name)
 	}
 
+	var caData string
+	if cl.CertificateAuthority != nil {
+		caData = aws.ToString(cl.CertificateAuthority.Data)
+	}
+
 	return &ClusterSummary{
-		Name:       aws.ToString(cl.Name),
-		ARN:        aws.ToString(cl.Arn),
-		Status:     cl.Status,
-		Version:    aws.ToString(cl.Version),
-		Endpoint:   aws.ToString(cl.Endpoint),
-		RegionHint: c.api.Options().Region,
+		Name:                     aws.ToString(cl.Name),
+		ARN:                      aws.ToString(cl.Arn),
+		Status:                   cl.Status,
+		Version:                  aws.ToString(cl.Version),
+		Endpoint:                 aws.ToString(cl.Endpoint),
+		RegionHint:               c.api.Options().Region,
+		CertificateAuthorityData: caData,
 	}, nil
 }
 
